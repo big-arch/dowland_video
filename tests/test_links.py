@@ -10,7 +10,7 @@ from mediagrab.links import (
     extract_urls,
     is_playlist_url,
     normalize_url,
-    split_supported,
+    is_public_url,
 )
 
 
@@ -118,12 +118,24 @@ def test_normalize_keeps_playlist_id() -> None:
     assert is_playlist_url(url)
 
 
-def test_split_supported() -> None:
-    supported, unsupported = split_supported(
-        "https://youtu.be/1 https://example.com/x https://vk.com/video-1_2"
-    )
-    assert supported == ["https://youtu.be/1", "https://vk.com/video-1_2"]
-    assert unsupported == ["https://example.com/x"]
+def test_generic_links_preserve_signatures_and_order() -> None:
+    url = "http://www.example.com/video(1)/?sig=a%2fb+z&sig=2#chapter-2"
+    assert extract_urls(f"{url} https://youtu.be/1 {url}") == [url, "https://youtu.be/1"]
+    assert extract_urls("см. (site.example/path(1)).") == ["https://site.example/path(1)"]
+    assert normalize_url("example.org/v?next=https://example.net") == "https://example.org/v?next=https://example.net"
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/hosts", "ftp://example.org/test", "http://localhost/a",
+    "https://127.0.0.1/", "https://[::1]/", "https://[::ffff:192.168.1.1]/",
+    "http://169.254.169.254/a", "http://2130706433", "http://0x7f.1", "http://192.168.1.5/",
+    "http://example.com@localhost/a", "http://user:pw@www.example.org/", "http://printer.local",
+    "http://[::", "http://example.org:70000/", "http://foo.internal:8888",
+    "https://example.org/#__youtubedl_smuggle=abc", "http://198.18.1.14/",
+])
+def test_reject_local_and_non_web_addresses(url: str) -> None:
+    assert not is_public_url(url)
+    assert normalize_url(url) is None
 
 
 def test_settings_limit_depends_on_local_api(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

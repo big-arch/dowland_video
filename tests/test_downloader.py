@@ -74,6 +74,51 @@ def test_estimate_size_sums_formats() -> None:
     assert Downloader._estimate_size({"filesize": 7}) == 7
 
 
+def test_auto_uses_highest_fitting_video_and_audio_pair(tmp_path):
+    from mediagrab.downloader import MediaDL
+    from mediagrab.quality import fit_selector
+
+    downloader = Downloader(make_settings(tmp_path))
+    downloader.ffmpeg = "ffmpeg"
+    formats = [
+        dict(format_id="4k", height=2160, vcodec="vp9", acodec="none", filesize=100),
+        dict(format_id="hd", height=1080, vcodec="vp9", acodec="none", filesize=46),
+        dict(format_id="sd", height=720, vcodec="avc1", acodec="aac", filesize=25),
+        dict(format_id="big", vcodec="none", acodec="aac", filesize=6, abr=256),
+        dict(format_id="small", vcodec="none", acodec="aac", filesize=3, abr=128),
+    ]
+    for fmt in formats:
+        fmt.update(url="https://example.com/" + fmt["format_id"] + ".mp4", ext="mp4")
+    with MediaDL({"format": downloader._video_format(0), "quiet": True}) as ydl:
+        ydl.format_selector = fit_selector(ydl.format_selector, 50)
+        info = ydl.process_ie_result({"id": "test", "title": "test", "formats": formats}, download=False)
+    assert [f["format_id"] for f in info["requested_formats"]] == ["hd", "small"]
+
+
+def test_auto_oversized_stops_before_transfer():
+    from mediagrab.quality import fit_selector
+    def reject(ctx):
+        pytest.fail("oversized formats should never be selected")
+    with pytest.raises(FileTooLarge) as info:
+        list(fit_selector(reject, 10)({"formats": [{"filesize": 30}, {"filesize": 20}]}))
+    assert info.value.size == 20
+
+
+def test_generic_never_receives_session_or_proxy(tmp_path):
+    settings = make_settings(tmp_path)
+    settings.cookies_dir.mkdir()
+    (settings.cookies_dir / "cookies.txt").write_text("mock")
+    settings.proxy = "http://127.0.0.1:7890"
+    downloader = Downloader(settings)
+    assert downloader._cookiefile("generic") is None
+    options = downloader._base_options(platform="generic", kind="video", value=0, workdir=tmp_path,
+                                       on_progress=lambda _: None, cancel=threading.Event())
+    assert "cookiefile" not in options and options["proxy"] == ""
+    assert options["writethumbnail"] is False
+    options["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 100,
+                                  "total_bytes_estimate": 200 * 1024 * 1024})
+
+
 @pytest.mark.parametrize(
     ("text", "needle"),
     [

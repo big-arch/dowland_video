@@ -19,14 +19,13 @@ class DownloadFailed(BotError):
 
 
 class FileTooLarge(DownloadFailed):
-    def __init__(self, size: int, limit: int) -> None:
+    def __init__(self, size: int, limit: int, *, retry_lower: bool = False) -> None:
+        self.retry_lower = retry_lower
         self.size = size
         self.limit = limit
         super().__init__(
             f"Файл весит {human_size(size)}, а лимит отправки — {human_size(limit)}.\n"
-            "Выбранное качество сохранено — видео автоматически не уменьшаю. "
-            "Пришлите ссылку заново и выберите качество ниже или включите локальный Bot API сервер "
-            "(см. README, раздел «Файлы больше 50 МБ»)."
+            "Попробуйте выбрать качество ниже. Отправляю видео одним файлом."
         )
 
     def __str__(self) -> str:  # маркер, который переживает обёртки yt-dlp

@@ -10,3 +10,4 @@ cookies/
 .uvcache/
 .tmp/
 *.log
+integrations/hermes/mediagrab_links/project.txt

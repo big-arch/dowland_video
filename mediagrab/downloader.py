@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -12,11 +14,13 @@ from pathlib import Path
 from typing import Callable
 
 import yt_dlp
-from yt_dlp.utils import DownloadError as YtDlpError
+from yt_dlp.networking import HEADRequest
+from yt_dlp.networking.exceptions import RequestError
 
 from . import threads as threads_module
 from .config import Settings
-from .quality import BEST_VIDEO
+from .links import GENERIC
+from .quality import BEST_VIDEO, fit_selector
 from .errors import (
     DownloadCancelled,
     DownloadFailed,
@@ -31,8 +35,54 @@ AUDIO_BITRATES = (320, 256, 192, 128, 96, 64)
 
 ProgressCallback = Callable[["Progress"], None]
 
-_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 _VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+
+
+class MediaDL(yt_dlp.YoutubeDL):
+    """Используем HTTP-клиенты Python, для которых процесс проверяет адрес сокета."""
+
+    def build_request_director(self, handlers, preferences=None):
+        allowed = [h for h in handlers if h.RH_KEY in {"Urllib", "Requests"}]
+        return super().build_request_director(allowed, preferences)
+
+    def urlopen(self, req):
+        url = req if isinstance(req, str) else getattr(req, "url", None) or req.get_full_url()
+        if not url.lower().startswith(("http://", "https://")):
+            raise DownloadFailed("Нужна веб-ссылка на видео.")
+        return super().urlopen(req)
+
+    def process_info(self, info_dict):
+        if info_dict.get("is_live") or info_dict.get("live_status") == "is_live":
+            raise DownloadFailed("Прямой эфир ещё идёт. Пришлите запись после завершения.")
+        for fmt in info_dict.get("requested_formats") or [info_dict]:
+            if fmt.get("protocol") not in {
+                "http", "https", "http_dash_segments", "http_dash_segments_generator",
+                "m3u8", "m3u8_native", "ism",
+            }:
+                raise DownloadFailed("Для этого видео нет доступного веб-потока.")
+        return super().process_info(info_dict)
+
+    def choose_for_telegram(self, platform: str, limit: int) -> None:
+        # У VK прямой MP4 часто не имеет размера в списке форматов, зато
+        # CDN отдаёт его в заголовках. Для других сайтов нет лишних запросов.
+        attempts = 0
+
+        def vk_size(fmt):
+            nonlocal attempts
+            if (attempts >= 3 or fmt.get("protocol") not in {"https", "http"}
+                    or fmt.get("acodec") == "none" or not fmt.get("url")):
+                return None
+            attempts += 1
+            try:
+                request = HEADRequest(fmt["url"], headers=fmt.get("http_headers"),
+                                      extensions={"timeout": 2})
+                with self.urlopen(request) as response:
+                    return int(response.headers.get("Content-Length") or 0)
+            except (RequestError, ValueError, OSError):
+                return None
+
+        self.params["compat_opts"].add("manifest-filesize-approx")
+        self.format_selector = fit_selector(self.format_selector, limit, vk_size if platform == "vk" else None)
 
 
 @dataclass(slots=True)
@@ -86,16 +136,22 @@ def _friendly_error(text: str, platform: str) -> str:
     rules: list[tuple[str, str]] = [
         (
             r"sign in to confirm|confirm you.?re not a bot|not a bot",
-            "YouTube отклонил запрос с IP сервера. Администратору: обновите cookies "
-            "(YOUTUBE_COOKIES_B64 или cookies/youtube.txt). Если ошибка остаётся, "
-            "настройте PROXY_URL или перенесите бота с GitHub Actions на другой сервер.",
+            "YouTube запросил подтверждение. Проверьте доступ к ролику и актуальность cookies.",
         ),
         (
             r"login required|login_required|checkpoint|rate.?limit|"
             r"empty media response|requested content is not available|"
             r"please wait a few minutes|too many requests",
-            f"{platform.title() if platform else 'Площадка'} требует вход или "
-            "ограничил запросы. Положите cookies в папку cookies/ (см. README).",
+            "Сайт требует входа или временно ограничил запросы. Попробуйте позже "
+            "или проверьте cookies для этой площадки.",
+        ),
+        (
+            r"drm protected|drm-protected|digital rights management|protected by drm",
+            "Видео защищено DRM. Загрузка недоступна.",
+        ),
+        (
+            r"blocked private dns|blocked local|private address|blocked network",
+            "Принимаю только ссылки на публичные сайты.",
         ),
         (
             r"private|is not available|not available in your country|geo.?restrict|"
@@ -190,6 +246,8 @@ class Downloader:
         return None
 
     def _cookiefile(self, platform: str) -> str | None:
+        if platform == GENERIC:
+            return None
         for name in (f"{platform}.txt", "cookies.txt"):
             path = self.settings.cookies_dir / name
             if path.is_file() and path.stat().st_size > 0:
@@ -208,6 +266,7 @@ class Downloader:
         workdir: Path,
         on_progress: ProgressCallback,
         cancel: threading.Event,
+        auto_fit: bool = False,
     ) -> MediaResult:
         """Скачивает видео в выбранном качестве; MP3 подгоняет под лимит."""
         workdir = workdir.resolve()
@@ -231,18 +290,23 @@ class Downloader:
                     kind=kind,
                     quality=quality,
                     workdir=workdir / "threads",
+                    auto_fit=auto_fit,
                     on_progress=on_progress,
                     cancel=cancel,
                 )
             except DownloadCancelled:
                 raise
             except DownloadFailed as exc:
-                log.warning("Threads resolver не сработал: %s", exc)
+                log.warning("Threads resolver: %s", type(exc).__name__)
                 if not self._looks_like_network_error(exc):
                     raise
                 # падаем в общий yt-dlp-путь ниже
 
-        ladder = [quality] if kind == "video" else self._ladder(kind, quality)
+        # При неизвестном размере допускаем лишь одну повторную попытку.
+        # Для ручного выбора никогда не снижаем установленное качество.
+        ladder = [quality]
+        if auto_fit and kind == "video" and quality == BEST_VIDEO:
+            ladder.append(720)
         last_error: DownloadFailed | None = None
 
         for index, value in enumerate(ladder):
@@ -259,9 +323,10 @@ class Downloader:
                     on_progress=on_progress,
                     cancel=cancel,
                     force_generic=(platform == "threads"),
+                    auto_fit=auto_fit,
                 )
             except FileTooLarge as exc:
-                if kind == "video":
+                if index + 1 >= len(ladder) or not exc.retry_lower:
                     raise
                 last_error = exc
                 log.info("Файл больше лимита (%s), пробую ниже", human_size(exc.size))
@@ -319,11 +384,11 @@ class Downloader:
             if status.get("status") == "downloading":
                 total = int(status.get("total_bytes") or status.get("total_bytes_estimate") or 0)
                 downloaded = int(status.get("downloaded_bytes") or 0)
-                estimate = self._estimate_size(info)
-                if estimate and estimate > source_limit:
-                    raise FileTooLarge(estimate, max_bytes)
-                if max(total, downloaded) > source_limit:
-                    raise FileTooLarge(max(total, downloaded), max_bytes)
+                # total_bytes_estimate бывает завышен для HLS. Жёсткая граница
+                # опирается только на подтверждённый размер или полученные байты.
+                actual = max(downloaded, int(status.get("total_bytes") or 0))
+                if actual > source_limit:
+                    raise FileTooLarge(actual, max_bytes, retry_lower=(info.get("height") or 0) > 720)
                 on_progress(
                     Progress(
                         stage="downloading",
@@ -355,12 +420,12 @@ class Downloader:
                 if kind == "video"
                 else "bestaudio/worst[acodec!=none]/b[height<=360]/b"
             ),
-            "outtmpl": {"default": "%(title).70B [%(id)s].%(ext)s"},
+            "outtmpl": {"default": "media.%(ext)s"},
             "paths": {"home": str(workdir), "temp": str(workdir)},
             "noplaylist": True,
             "playlist_items": "1",
             "quiet": True,
-            "no_warnings": False,
+            "no_warnings": True,
             "noprogress": True,
             "no_color": True,
             "nocheckcertificate": False,
@@ -369,31 +434,34 @@ class Downloader:
             "windowsfilenames": True,
             "overwrites": True,
             "continuedl": False,
-            "retries": 3,
-            "fragment_retries": 3,
-            "extractor_retries": 2,
-            "file_access_retries": 3,
+            "retries": 1,
+            "fragment_retries": 2,
+            "skip_unavailable_fragments": False,
+            "extractor_retries": 1,
+            "file_access_retries": 1,
             "socket_timeout": self.settings.request_timeout,
             "concurrent_fragment_downloads": 4,
             "progress_hooks": [hook],
             "postprocessor_hooks": [pp_hook],
             "ignoreerrors": False,
-            "geo_bypass": True,
-            "writethumbnail": bool(self.ffmpeg),
+            "external_downloader": "native",
+            "external_downloader_args": {"ffmpeg_i": ["-protocol_whitelist", "file,pipe"]},
+            "postprocessor_args": {
+                f"{pp}+ffmpeg_i": ["-protocol_whitelist", "file,pipe"]
+                for pp in ("merger", "extractaudio", "metadata", "fixupm3u8", "fixupm4a",
+                           "fixupstretched", "fixupduration", "fixupduplicatemoov", "fixuptimestamp")
+            },
+            "proxy": "",
+            "writethumbnail": False,
             "postprocessors": [],
         }
 
         if self.ffmpeg:
             options["ffmpeg_location"] = self.ffmpeg
-            options["postprocessors"].append(
-                {"key": "FFmpegThumbnailsConvertor", "format": "jpg"}
-            )
-        if self.js_runtime:
+        if self.js_runtime is not None:
             options["js_runtimes"] = self.js_runtime
 
-        if cookie := self._cookiefile(platform):
-            options["cookiefile"] = cookie
-        if self.settings.proxy:
+        if self.settings.proxy and platform != GENERIC:
             options["proxy"] = self.settings.proxy
 
         if kind == "video":
@@ -436,6 +504,7 @@ class Downloader:
         on_progress: ProgressCallback,
         cancel: threading.Event,
         force_generic: bool = False,
+        auto_fit: bool = False,
     ) -> MediaResult:
         options = self._base_options(
             platform=platform,
@@ -445,16 +514,20 @@ class Downloader:
             on_progress=on_progress,
             cancel=cancel,
         )
-        if force_generic:
-            options["force_generic_extractor"] = True
         if platform == "threads":
             options.setdefault("http_headers", {})["Referer"] = "https://www.threads.com/"
         elif platform == "rutube":
             options.setdefault("http_headers", {})["Referer"] = "https://rutube.ru/"
 
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=True)
+            with MediaDL(options) as ydl:
+                if cookie := self._cookiefile(platform):
+                    # Загружаем в память. yt-dlp не должен перезаписывать один
+                    # общий файл при одновременных скачиваниях.
+                    ydl.cookiejar.load(cookie, ignore_discard=True, ignore_expires=False)
+                if kind == "video" and auto_fit:
+                    ydl.choose_for_telegram(platform, self.settings.max_upload_bytes)
+                info = ydl.extract_info(url, download=True, force_generic_extractor=force_generic)
                 if not info:
                     raise DownloadFailed("Площадка не вернула информацию о видео.")
                 if "entries" in info:
@@ -476,36 +549,29 @@ class Downloader:
                 path = fitted
                 size = path.stat().st_size
         if size > max_bytes:
-            raise FileTooLarge(size, max_bytes)
+            raise FileTooLarge(size, max_bytes, retry_lower=(info.get("height") or 0) > 720)
 
-        if kind == "video" and path.suffix.lower() not in {".mp4", ".m4v"}:
-            path = self._remux_mp4(path)
-
-        # Контейнер после remux тоже должен укладываться в лимит отправки.
-        if path.stat().st_size > max_bytes:
-            raise FileTooLarge(path.stat().st_size, max_bytes)
-
-        thumbnail = self._prepare_thumbnail(workdir, path)
+        if kind == "video" and (platform == GENERIC or not info.get("height") or not info.get("width")):
+            self._probe_video(path, info, required=platform == GENERIC)
         duration = info.get("duration")
         return MediaResult(
             path=path,
             kind=kind,
             platform=platform,
             title=str(info.get("title") or path.stem),
-            source_url=str(info.get("webpage_url") or url),
+            source_url=url,
             size=path.stat().st_size,
             uploader=str(info.get("uploader") or info.get("channel") or ""),
-            duration=int(duration) if duration else None,
+            duration=int(float(duration)) if duration else None,
             width=info.get("width"),
             height=info.get("height"),
-            thumbnail=thumbnail,
         )
 
     @staticmethod
     def _locate_download(ydl, info: dict, workdir: Path, kind: str) -> Path:
         if kind == "audio":
             mp3_files = sorted(
-                (p for p in workdir.glob("*.mp3") if p.is_file() and p.stat().st_size > 0),
+                (p for p in workdir.glob("*.mp3") if not p.is_symlink() and p.is_file() and p.stat().st_size > 0),
                 key=lambda p: p.stat().st_mtime,
             )
             if mp3_files:
@@ -523,86 +589,50 @@ class Downloader:
             pass
 
         for candidate in candidates:
-            if candidate.is_file() and candidate.stat().st_size > 0:
+            if (candidate.resolve().parent == workdir.resolve() and not candidate.is_symlink()
+                    and candidate.is_file() and candidate.stat().st_size > 0):
                 return candidate
 
         suffixes = {".mp3"} if kind == "audio" else _VIDEO_SUFFIXES
         files = [
             path
             for path in workdir.iterdir()
-            if path.is_file() and path.suffix.lower() in suffixes and path.stat().st_size > 0
+            if not path.is_symlink() and path.is_file() and path.suffix.lower() in suffixes
+            and path.stat().st_size > 0
         ]
         if files:
             return max(files, key=lambda p: p.stat().st_mtime)
 
         raise DownloadFailed("После скачивания не найден готовый файл.")
 
-    def _remux_mp4(self, source: Path) -> Path:
-        if not self.ffmpeg:
-            return source
-        target = source.with_name(source.stem + ".remux.mp4")
-        command = [
-            self.ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(source),
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(target),
-        ]
+    def _probe_video(self, path: Path, info: dict, *, required: bool) -> None:
+        """У прямых ссылок часто нет метаданных. Проверяем реальный тип и размер кадра."""
+        probe = Path(self.ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe") if self.ffmpeg else None
+        command = str(probe) if probe and probe.is_file() else shutil.which("ffprobe")
+        if not command:
+            if required:
+                raise DownloadFailed("Для проверки видео с этого сайта нужен ffprobe.")
+            return
         try:
-            result = subprocess.run(command, capture_output=True, timeout=600)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning("remux failed: %s", exc)
-            return source
-        if result.returncode == 0 and target.is_file() and target.stat().st_size > 0:
-            source.unlink(missing_ok=True)
-            return target
-        target.unlink(missing_ok=True)
-        log.warning("remux failed: %s", result.stderr.decode("utf-8", "replace")[:300])
-        return source
-
-    def _prepare_thumbnail(self, workdir: Path, media: Path) -> Path | None:
-        if not self.ffmpeg:
-            return None
-        images = [
-            path
-            for path in workdir.iterdir()
-            if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES
-        ]
-        if not images:
-            return None
-        source = max(images, key=lambda p: p.stat().st_size)
-        target = workdir / "thumb.jpg"
-        command = [
-            self.ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(source),
-            "-vf",
-            "scale=320:-2",
-            "-q:v",
-            "5",
-            str(target),
-        ]
-        try:
-            result = subprocess.run(command, capture_output=True, timeout=120)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        for image in images:
-            image.unlink(missing_ok=True)
-        if result.returncode == 0 and target.is_file() and target.stat().st_size > 0:
-            return target
-        target.unlink(missing_ok=True)
-        return None
+            result = subprocess.run(
+                [command, "-v", "error", "-protocol_whitelist", "file,pipe",
+                 "-select_streams", "V:0", "-show_entries",
+                 "stream=width,height:format=duration,format_name", "-of", "json", str(path)],
+                capture_output=True, check=True, timeout=12,
+            )
+            data = json.loads(result.stdout)
+            stream = data["streams"][0]
+            fmt = data.get("format", {})
+            if fmt.get("format_name", "").endswith("_pipe") or fmt.get("format_name") in {
+                "image2", "image2pipe", "gif", "apng", "hls", "dash", "concat",
+            }:
+                raise ValueError("not a video file")
+            info.update(width=int(stream["width"]), height=int(stream["height"]))
+            if not info.get("duration") and fmt.get("duration"):
+                info["duration"] = float(fmt["duration"])
+        except (OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError) as exc:
+            if required:
+                raise DownloadFailed("По ссылке нет доступного видео. Проверьте страницу или пришлите прямую ссылку.") from exc
 
     def _translate(self, exc: BaseException, platform: str) -> DownloadFailed:
         cause = _find_cause(exc, (DownloadCancelled, FileTooLarge, DownloadFailed))
@@ -612,7 +642,6 @@ class Downloader:
             raise cause
 
         text = str(exc)
-        log.debug("yt-dlp error: %s", text)
 
         marker = re.search(r"DL_TOO_LARGE:(\d+):(\d+)", text, re.IGNORECASE)
         if marker:
@@ -633,6 +662,7 @@ class Downloader:
         workdir: Path,
         on_progress: ProgressCallback,
         cancel: threading.Event,
+        auto_fit: bool = False,
     ) -> MediaResult:
         media = self._threads.resolve(url)
         on_progress(Progress(stage="processing", title=media.title))
@@ -657,7 +687,7 @@ class Downloader:
             cancel=cancel,
             on_progress=direct_progress,
             max_height=quality if kind == "video" else 0,
-            allow_quality_fallback=(kind != "video"),
+            allow_quality_fallback=(kind != "video" or auto_fit),
         )
 
         if kind == "audio":
@@ -725,6 +755,8 @@ class Downloader:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(source),
             "-vn",

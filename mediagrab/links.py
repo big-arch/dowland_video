@@ -1,14 +1,12 @@
-"""Разбор ссылок: нормализация, определение площадки, короткие ссылки."""
+"""Разбор ссылок без сетевых запросов в обработчике Telegram."""
 
 from __future__ import annotations
 
-import logging
+import ipaddress
 import re
-import urllib.error
-import urllib.request
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-log = logging.getLogger(__name__)
+GENERIC = "generic"
 
 # площадка -> домены (совпадение по хосту или поддомену)
 PLATFORM_HOSTS: dict[str, tuple[str, ...]] = {
@@ -25,20 +23,70 @@ PLATFORM_HOSTS: dict[str, tuple[str, ...]] = {
 _KEEP_QUERY: dict[str, set[str]] = {
     "youtube": {"v", "t", "start"},
     "rutube": {"p"},
-    "vk": {"oid", "id", "z", "t", "hd"},
+    "vk": {"oid", "id", "z", "t", "hd", "hash", "access_key", "list"},
 }
 
-_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'«»]+", re.IGNORECASE)
-_BARE_RE = re.compile(
-    r"(?<![\w./@-])("
-    r"(?:youtube\.com|youtu\.be|instagram\.com|tiktok\.com|threads\.(?:com|net)|"
-    r"x\.com|twitter\.com|rutube\.ru|vk\.com|vkvideo\.ru|vk\.ru)"
-    r"/[^\s<>\"'«»]+)",
+_URL_RE = re.compile(
+    r"(?<![\w./@-])(?:https?://|www\.|(?:[\w-]+\.)+[\w-]{2,63}/)[^\s<>\"«»]+",
     re.IGNORECASE,
 )
-_TRAILING = ".,;:!?)]}>»\"'"
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
+_LOCAL_SUFFIXES = ("localhost", "local", "localdomain", "internal", "lan", "home.arpa")
 
-_SHORTENERS = ("t.co", "vm.tiktok.com", "vt.tiktok.com", "instagram.com/share/")
+
+def public_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return public_address(str(ip.ipv4_mapped))
+        if ip.sixtofour or ip.teredo or ip.is_site_local or ip.scope_id:
+            return False
+        if ip in ipaddress.ip_network("64:ff9b::/96"):
+            return public_address(str(ipaddress.IPv4Address(int(ip) & 0xffffffff)))
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def public_host(host: str) -> bool:
+    """Проверка самого имени. Фактические адреса проверяются при подключении."""
+    host = host.lower().rstrip(".")
+    if not host or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return public_address(host)
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    labels = ascii_host.split(".")
+    return (
+        len(ascii_host) <= 253 and len(labels) >= 2
+        and all(_HOST_LABEL.fullmatch(label) for label in labels)
+        and not re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", labels[-1])
+        and not any(_host_matches(ascii_host, suffix) for suffix in _LOCAL_SUFFIXES)
+    )
+
+
+def is_public_url(url: str) -> bool:
+    if not url or len(url) > 8192 or re.search(r"[\x00-\x20\x7f\\]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (
+            parts.scheme in {"http", "https"} and parts.username is None
+            and parts.port != 0 and public_host(parts.hostname or "")
+            and "__youtubedl_smuggle" not in parts.fragment.lower()
+            and not any(key.lower() == "__youtubedl_smuggle"
+                        for key, _ in parse_qsl(parts.fragment, keep_blank_values=True))
+        )
+    except ValueError:
+        return False
 
 
 def _host_matches(host: str, domain: str) -> bool:
@@ -66,22 +114,24 @@ def normalize_url(raw: str) -> str | None:
         return None
     if raw.startswith("//"):
         raw = "https:" + raw
-    elif "://" not in raw:
+    elif not re.match(r"^[a-z][a-z0-9+.-]*://", raw, re.I):
         raw = "https://" + raw.lstrip("/")
 
-    try:
-        parts = urlsplit(raw)
-    except ValueError:
+    if not is_public_url(raw):
         return None
-
+    parts = urlsplit(raw)
     host = (parts.hostname or "").lower().rstrip(".")
-    if not host or "." not in host:
-        return None
+    platform = detect_platform(raw)
+    # CDN и другие сайты подписывают путь, параметры (включая порядок и
+    # кодировку), а иногда и имя www. Не пересобираем такие ссылки.
+    if not platform or parts.path.lower().endswith(
+        (".mp4", ".webm", ".mov", ".mkv", ".m4v", ".m3u8", ".mpd", ".mp3", ".m4a")
+    ):
+        return raw
     if host.startswith("www."):
         host = host[4:]
 
-    platform = detect_platform(f"https://{host}/")
-    keep = _KEEP_QUERY.get(platform or "", set())
+    keep = _KEEP_QUERY.get(platform, set())
     if platform == "youtube" and parts.path.rstrip("/") == "/playlist":
         keep = keep | {"list"}
 
@@ -90,14 +140,6 @@ def normalize_url(raw: str) -> str | None:
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
         if key in keep
     ]
-    # VK: video_ext.php требует oid/id в query, иначе ссылка нерабочая
-    if platform == "vk" and "video_ext.php" in parts.path and not query_pairs:
-        query_pairs = [
-            (key, value)
-            for key, value in parse_qsl(parts.query, keep_blank_values=True)
-            if key in {"oid", "id", "hash", "hd"}
-        ]
-
     netloc = host
     # TikTokIE распознаёт полные ссылки на ролик только на www.tiktok.com.
     # Короткие vm/vt ссылки оставляем для соответствующего extractor.
@@ -122,13 +164,13 @@ def extract_urls(text: str) -> list[str]:
     """Достаёт из текста все ссылки, нормализует и отбрасывает мусор."""
     if not text:
         return []
-    candidates: list[str] = [m.group(0) for m in _URL_RE.finditer(text)]
-    candidates += [m.group(1) for m in _BARE_RE.finditer(text)]
-
     result: list[str] = []
     seen: set[str] = set()
-    for candidate in candidates:
-        candidate = candidate.rstrip(_TRAILING)
+    for match in _URL_RE.finditer(text):
+        candidate = match.group().rstrip(".,;:!?»\"'")
+        for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
+            while candidate.endswith(right) and candidate.count(right) > candidate.count(left):
+                candidate = candidate[:-1]
         normalized = normalize_url(candidate)
         if not normalized or normalized in seen:
             continue
@@ -146,46 +188,3 @@ def is_playlist_url(url: str) -> bool:
     if _host_matches(host, "rutube.ru") and "/playlist/" in parts.path:
         return True
     return False
-
-
-def resolve_short_url(url: str, *, proxy: str | None = None, timeout: int = 8) -> str:
-    """Раскрывает t.co / vm.tiktok.com и подобные редиректы (best effort)."""
-    lowered = url.lower()
-    if not any(marker in lowered for marker in _SHORTENERS):
-        return url
-
-    handlers: list[urllib.request.BaseHandler] = []
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    opener = urllib.request.build_opener(*handlers)
-
-    for method in ("HEAD", "GET"):
-        request = urllib.request.Request(
-            url,
-            method=method,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-                **({"Range": "bytes=0-0"} if method == "GET" else {}),
-            },
-        )
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                final = response.geturl()
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            log.debug("short url resolve failed (%s): %s", method, exc)
-            continue
-        if final and final != url:
-            normalized = normalize_url(final)
-            if normalized:
-                return normalized
-    return url
-
-
-def split_supported(text: str) -> tuple[list[str], list[str]]:
-    """Возвращает (поддерживаемые, неподдерживаемые) ссылки из текста."""
-    supported: list[str] = []
-    unsupported: list[str] = []
-    for url in extract_urls(text):
-        (supported if detect_platform(url) else unsupported).append(url)
-    return supported, unsupported

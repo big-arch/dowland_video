@@ -52,6 +52,11 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
 def media_server(tmp_path_factory) -> str:
     root = tmp_path_factory.mktemp("media")
     sample = root / "sample.mp4"
+    (root / "video.html").write_text(
+        '<html><head><title>Тест</title></head><body>'
+        '<video controls><source src="/sample.mp4?sig=a%2Bb&amp;x=y" type="video/mp4"></video>'
+        '</body></html>', encoding="utf-8")
+    (root / "fake.mp4").write_bytes(b"not a real video" * 1000)
     subprocess.run(
         [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -62,6 +67,12 @@ def media_server(tmp_path_factory) -> str:
         ],
         check=True,
     )
+    for fmt, output in [("hls", "playlist.m3u8"), ("dash", "manifest.mpd")]:
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(sample),
+             "-map", "0", "-c", "copy", "-f", fmt, output],
+            check=True, cwd=root,
+        )
 
     handler = functools.partial(_QuietHandler, directory=str(root))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -110,6 +121,32 @@ def test_extract_mp3(media_server: str, tmp_path: Path) -> None:
 
     assert result.ext == "mp3"
     assert result.size > 1_000
+
+
+@pytest.mark.parametrize("endpoint", ["video.html", "sample.mp4?token=123", "playlist.m3u8", "manifest.mpd"])
+def test_generic_html_and_direct_links(media_server, tmp_path, endpoint):
+    result = Downloader(make_settings(tmp_path)).fetch(
+        url=f"{media_server}/{endpoint}", platform="generic", kind="video", quality=0,
+        auto_fit=True, workdir=tmp_path / "generic", on_progress=lambda _: None,
+        cancel=threading.Event(),
+    )
+    assert (result.width, result.height) == (320, 240)
+    assert result.path.is_file() and result.ext == "mp4" and 1 <= result.duration <= 3
+    import json
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name",
+                            "-of", "json", str(result.path)], check=True, capture_output=True)
+    assert {s["codec_name"] for s in json.loads(probe.stdout)["streams"]} == {"h264", "aac"}
+    assert result.source_url.endswith(endpoint)
+
+
+def test_disguised_non_video_rejected(media_server, tmp_path):
+    from mediagrab.errors import DownloadFailed
+    with pytest.raises(DownloadFailed):
+        Downloader(make_settings(tmp_path)).fetch(
+            url=f"{media_server}/fake.mp4", platform="generic", kind="video", quality=0,
+            auto_fit=True, workdir=tmp_path / "fake", on_progress=lambda _: None,
+            cancel=threading.Event(),
+        )
 
 
 def test_file_too_large(media_server: str, tmp_path: Path) -> None:

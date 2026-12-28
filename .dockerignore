@@ -11,3 +11,5 @@ downloads
 tests
 *.log
 .env
+.git
+integrations

@@ -151,18 +151,14 @@ class ThreadsResolver:
                 pairs.append(f"{name}={value}")
         return "; ".join(pairs)
 
-    def _headers(self, base: dict[str, str]) -> dict[str, str]:
-        headers = dict(base)
-        if cookie := self._cookie_header():
-            headers["Cookie"] = cookie
-        return headers
-
     def _get_page(self, url: str) -> str:
-        request = urllib.request.Request(url, headers=self._headers(_BASE_HEADERS))
+        request = urllib.request.Request(url, headers=_BASE_HEADERS)
+        if cookie := self._cookie_header():
+            request.add_unredirected_header("Cookie", cookie)
         try:
             with self._opener().open(request, timeout=self.settings.request_timeout) as response:
                 charset = response.headers.get_content_charset() or "utf-8"
-                return response.read().decode(charset, errors="replace")
+                return response.read(8 * 1024 * 1024).decode(charset, errors="replace")
         except urllib.error.HTTPError as exc:
             raise DownloadFailed(
                 f"Threads ответил ошибкой {exc.code}. Попробуйте позже или другую ссылку.",
@@ -280,7 +276,9 @@ class ThreadsResolver:
         cancel,
         on_progress: Callable[[int, int], None],
     ) -> None:
-        request = urllib.request.Request(url, headers=self._headers(_VIDEO_HEADERS))
+        if not url.lower().startswith(("https://", "http://")):
+            raise DownloadFailed("Недопустимая ссылка на видео.")
+        request = urllib.request.Request(url, headers=_VIDEO_HEADERS)
         try:
             response = self._opener().open(request, timeout=self.settings.request_timeout)
         except urllib.error.HTTPError as exc:

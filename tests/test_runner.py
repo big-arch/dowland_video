@@ -117,7 +117,7 @@ async def test_successful_video_job(tmp_path: Path) -> None:
         message, url="https://youtu.be/test", platform="youtube", kind="video", quality=720
     )
     assert job.id
-    assert message.answers and "Ставлю в очередь" in message.answers[0]
+    assert message.answers and "Начинаю загрузку" in message.answers[0]
 
     await wait_idle(runner)
 
@@ -147,6 +147,80 @@ async def test_best_video_sent_as_original_file(tmp_path):
     await wait_idle(runner)
     assert bot.send_document.await_count == 1
     assert bot.send_video.await_count == 0
+
+
+async def test_instant_repeat_is_private_and_quality_specific(tmp_path):
+    from types import SimpleNamespace
+    downloader = FakeDownloader()
+    runner, bot = make_runner(tmp_path, downloader)
+    bot.send_document.return_value = SimpleNamespace(document=SimpleNamespace(file_id="saved_id"))
+    kwargs = dict(url="https://example.org/movie", platform="generic", kind="video", quality=0)
+    for uid, fit in [(1, True), (1, True), (2, True), (1, False)]:
+        await runner.enqueue(FakeMessage(), **kwargs, user_id=uid, auto_fit=fit)
+        await wait_idle(runner)
+    assert len(downloader.calls) == 3
+    assert bot.send_document.await_args_list[1].kwargs["document"] == "saved_id"
+    assert "320×240" in bot.send_document.await_args_list[1].kwargs["caption"]
+    assert runner.stats.reused == 1
+
+
+async def test_queue_reserves_before_telegram_reply_and_rolls_back(tmp_path):
+    import pytest
+    from mediagrab.errors import BusyError
+    runner, bot = make_runner(tmp_path, FakeDownloader())
+    message = FakeMessage()
+    gate = asyncio.Event()
+    async def failing_answer(*args, **kwargs):
+        await gate.wait()
+        raise OSError("offline")
+    message.answer = failing_answer
+    kwargs = dict(url="https://example.org/item", platform="generic", kind="video", quality=0)
+    task = asyncio.create_task(runner.enqueue(message, **kwargs))
+    await asyncio.sleep(0)
+    with pytest.raises(BusyError):
+        await runner.enqueue(message, **kwargs)
+    gate.set()
+    with pytest.raises(OSError):
+        await task
+    assert not runner.has_active(1)
+    await runner.enqueue(FakeMessage(), **kwargs)
+    await wait_idle(runner)
+    assert runner.stats.success == 1
+
+
+async def test_metadata_starts_before_slow_telegram_reply(tmp_path):
+    downloader = FakeDownloader()
+    runner, bot = make_runner(tmp_path, downloader)
+    message = FakeMessage()
+    gate = asyncio.Event()
+    async def slow_answer(*args, **kwargs):
+        await gate.wait()
+        return FakeStatus()
+    message.answer = slow_answer
+    task = asyncio.create_task(runner.enqueue(message, url="https://example.com/a", platform="generic",
+                                              kind="video", quality=0, auto_fit=True))
+    for _ in range(100):
+        if downloader.calls:
+            break
+        await asyncio.sleep(.01)
+    assert len(downloader.calls) == 1
+    assert not task.done()
+    bot.send_document.assert_not_awaited()
+    gate.set()
+    await task
+    await wait_idle(runner)
+    assert runner.stats.success == 1
+
+
+async def test_multiple_links_can_queue_and_be_cancelled(tmp_path):
+    runner, bot = make_runner(tmp_path, FakeDownloader(block=True))
+    for i in range(3):
+        await runner.enqueue(FakeMessage(), url=f"https://example.com/{i}",
+                             platform="generic", kind="video", quality=0)
+    assert runner.active_count == 3
+    assert runner.cancel_user(1) == 3
+    await wait_idle(runner)
+    assert runner.stats.cancelled == 3
 
 
 async def test_failure_shows_error(tmp_path: Path) -> None:
