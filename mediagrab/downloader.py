@@ -63,12 +63,14 @@ class MediaDL(yt_dlp.YoutubeDL):
         return super().process_info(info_dict)
 
     def choose_for_telegram(self, platform: str, limit: int) -> None:
-        # У VK прямой MP4 часто не имеет размера в списке форматов, зато
-        # CDN отдаёт его в заголовках. Для других сайтов нет лишних запросов.
+        # Размер прямого файла у VK или у нескольких кнопок «Скачать»
+        # часто известен только CDN. Не опрашиваем одиночные ссылки.
         attempts = 0
 
-        def vk_size(fmt):
+        def direct_size(fmt):
             nonlocal attempts
+            if platform != "vk" and not fmt.get("mediagrab_variants"):
+                return None
             if (attempts >= 3 or fmt.get("protocol") not in {"https", "http"}
                     or fmt.get("acodec") == "none" or not fmt.get("url")):
                 return None
@@ -82,7 +84,7 @@ class MediaDL(yt_dlp.YoutubeDL):
                 return None
 
         self.params["compat_opts"].add("manifest-filesize-approx")
-        self.format_selector = fit_selector(self.format_selector, limit, vk_size if platform == "vk" else None)
+        self.format_selector = fit_selector(self.format_selector, limit, direct_size)
 
 
 @dataclass(slots=True)
@@ -521,6 +523,9 @@ class Downloader:
 
         try:
             with MediaDL(options) as ydl:
+                if platform == GENERIC:
+                    from .webpage import PageIE
+                    ydl.add_info_extractor(PageIE())
                 if cookie := self._cookiefile(platform):
                     # Загружаем в память. yt-dlp не должен перезаписывать один
                     # общий файл при одновременных скачиваниях.

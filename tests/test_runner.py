@@ -164,6 +164,68 @@ async def test_instant_repeat_is_private_and_quality_specific(tmp_path):
     assert runner.stats.reused == 1
 
 
+async def test_stalled_upload_is_cancelled_once_and_releases_the_job(tmp_path):
+    runner, bot = make_runner(tmp_path, FakeDownloader())
+    runner._upload_idle = .06
+    cancelled = asyncio.Event()
+
+    async def stalled(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    bot.send_document.side_effect = stalled
+    await runner.enqueue(FakeMessage(), url="https://example.org/file", platform="generic",
+                         kind="video", quality=0)
+    await wait_idle(runner)
+    assert cancelled.is_set()
+    assert bot.send_document.await_count == 1 and runner.stats.failed == 1
+    assert "остановилась" in bot.edit_message_text.await_args.kwargs["text"]
+    assert not list((tmp_path / "dl").iterdir())
+
+
+async def test_upload_counts_bytes_and_waits_for_confirmation(tmp_path):
+    runner, bot = make_runner(tmp_path, FakeDownloader())
+    runner._upload_idle = .04
+    runner._confirm_timeout = 3
+    confirmation = asyncio.Event()
+
+    async def progress(**kwargs):
+        if "подтверждения" in kwargs["text"]:
+            confirmation.set()
+
+    async def send(**kwargs):
+        parts = [chunk async for chunk in kwargs["document"].read(bot)]
+        assert b"".join(parts) == b"x" * 32
+        await asyncio.wait_for(confirmation.wait(), timeout=2)
+
+    bot.edit_message_text.side_effect = progress
+    bot.send_document.side_effect = send
+    job = await runner.enqueue(FakeMessage(), url="https://example.org/file", platform="generic",
+                               kind="video", quality=0)
+    await wait_idle(runner)
+    assert job.uploaded == 32 and confirmation.is_set() and runner.stats.success == 1
+
+
+async def test_confirmation_timeout_never_sends_a_duplicate(tmp_path):
+    runner, bot = make_runner(tmp_path, FakeDownloader())
+    runner._upload_idle = .04
+    runner._confirm_timeout = .09
+
+    async def no_confirmation(**kwargs):
+        async for _ in kwargs["document"].read(bot):
+            pass
+        await asyncio.Event().wait()
+
+    bot.send_document.side_effect = no_confirmation
+    await runner.enqueue(FakeMessage(), url="https://example.org/file", platform="generic",
+                         kind="video", quality=0)
+    await wait_idle(runner)
+    assert bot.send_document.await_count == 1 and runner.stats.failed == 1
+    assert "не подтвердил" in bot.edit_message_text.await_args.kwargs["text"]
+
+
 async def test_queue_reserves_before_telegram_reply_and_rolls_back(tmp_path):
     import pytest
     from mediagrab.errors import BusyError

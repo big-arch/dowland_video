@@ -54,11 +54,29 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     created: float = field(default_factory=time.monotonic)
     uploading: bool = False
+    uploaded: int = 0
+    last_chunk: float = 0.0
 
     @property
     def cache_key(self) -> tuple:
         return (self.user_id, self.chat_id, hashlib.sha256(self.url.encode()).digest(),
                 self.kind, self.quality, self.auto_fit)
+
+
+class UploadFile(FSInputFile):
+    """Считаем байты, принятые HTTP-клиентом, без загрузки файла в память."""
+
+    def __init__(self, path: Path, filename: str, job: Job) -> None:
+        super().__init__(path, filename=filename, chunk_size=256 * 1024)
+        self.job = job
+
+    async def read(self, bot: Bot):
+        self.job.uploaded = 0
+        self.job.last_chunk = time.monotonic()
+        async for chunk in super().read(bot):
+            yield chunk
+            self.job.uploaded += len(chunk)
+            self.job.last_chunk = time.monotonic()
 
 
 @dataclass(slots=True)
@@ -101,6 +119,8 @@ class Runner:
         self._jobs: dict[str, Job] = {}
         self._cache: dict[tuple, CachedFile] = {}
         self._upload_timeout = 1800 if settings.local_api_url else 600
+        self._upload_idle = max(45, settings.request_timeout * 3)
+        self._confirm_timeout = self._upload_timeout if settings.local_api_url else max(90, self._upload_idle)
         self._last_started: dict[int, float] = {}
         self._tasks: set[asyncio.Task] = set()
 
@@ -256,14 +276,7 @@ class Runner:
                 raise DownloadCancelled()
 
             job.uploading = True
-            update = asyncio.create_task(self._edit(
-                job, status_text(job.platform, job.kind, "📤 Отправляю в Telegram…"),
-            ))
-            try:
-                await self._send(job, result)
-            finally:
-                update.cancel()
-                await asyncio.gather(update, return_exceptions=True)
+            await self._upload(job, result)
 
             self.stats.success += 1
             self.stats.bytes_sent += result.size
@@ -382,6 +395,46 @@ class Runner:
         await self._delete_status(job)
         return True
 
+    async def _upload(self, job: Job, result: MediaResult) -> None:
+        job.last_chunk = time.monotonic()
+        sending = asyncio.create_task(self._send(job, result))
+        update = None
+        previous = -1
+        try:
+            while True:
+                if job.uploaded != previous and (update is None or update.done()):
+                    if update is not None:
+                        await asyncio.gather(update, return_exceptions=True)
+                    previous = job.uploaded
+                    if previous >= result.size:
+                        text = status_text(job.platform, job.kind, "📤 Жду подтверждения Telegram…")
+                    else:
+                        text = format_progress(
+                            Progress(stage="uploading", downloaded=previous, total=result.size),
+                            job.kind, job.platform,
+                        )
+                    update = asyncio.create_task(self._edit(job, text))
+                # Не блокируем передачу на редактировании статуса. После
+                # последнего байта API может отдельно загружать файл в Telegram.
+                done, _ = await asyncio.wait({sending}, timeout=min(4, self._upload_idle))
+                if done:
+                    return await sending
+                elapsed = time.monotonic() - job.last_chunk
+                if job.uploaded < result.size and elapsed >= self._upload_idle:
+                    raise DownloadFailed(
+                        "Передача файла в Telegram остановилась. Проверьте чат перед повторной попыткой."
+                    )
+                if job.uploaded >= result.size and elapsed >= self._confirm_timeout:
+                    raise DownloadFailed(
+                        "Telegram не подтвердил получение файла. Проверьте чат перед повторной попыткой."
+                    )
+        finally:
+            tasks = [sending] if update is None else [sending, update]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _send(self, job: Job, result: MediaResult) -> None:
         prefs = await self.store.get(job.user_id)
         caption = build_caption(
@@ -407,7 +460,7 @@ class Runner:
 
         title = clamp_text(" ".join((result.title or "media").split()), 60)
         filename = safe_filename(title, max_length=60) + "." + result.ext
-        document = FSInputFile(result.path, filename=filename)
+        document = UploadFile(result.path, filename, job)
         thumbnail = None
         if result.thumbnail and result.thumbnail.exists():
             thumbnail = FSInputFile(result.thumbnail, filename="thumb.jpg")
