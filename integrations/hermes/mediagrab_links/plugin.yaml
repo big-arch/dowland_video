@@ -1,0 +1,5 @@
+name: mediagrab_links
+version: 1.1.0
+description: "Forward authorized private Telegram video links to a local MediaGrab process."
+provides_hooks:
+  - post_gateway_admission

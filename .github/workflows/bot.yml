@@ -1,9 +1,7 @@
 name: MediaGrab bot
 
-# GitHub Actions не даёт запускать job дольше 6 часов, поэтому бот
-# перезапускается каждые 6 часов. Между окнами возможна пауза 10–30 минут:
-# сообщения, отправленные в это время, Telegram придержит и бот обработает
-# их при следующем старте (DROP_PENDING_UPDATES=false).
+# Резервный запуск на ограниченное время. Два получателя getUpdates для
+# одного токена конфликтуют. Перед включением остановите локального бота.
 
 on:
   schedule:
@@ -21,6 +19,7 @@ concurrency:
 
 jobs:
   poll:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_SCHEDULED_POLLING == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 355
 
@@ -79,7 +78,7 @@ jobs:
           fi
           chmod 600 cookies/*.txt 2>/dev/null || true
 
-      - name: Бот (5 ч 45 мин, затем автоперезапуск по расписанию)
+      - name: Бот (5 ч 45 мин)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DROP_PENDING_UPDATES: "false"
@@ -88,7 +87,7 @@ jobs:
           MAX_UPLOAD_MB: ${{ vars.MAX_UPLOAD_MB }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           MAX_CONCURRENT_DOWNLOADS: "2"
-          RATE_LIMIT_SECONDS: "10"
+          RATE_LIMIT_SECONDS: "0"
           YTDLP_JS_RUNTIME: node
           LOG_LEVEL: INFO
           PYTHONUNBUFFERED: "1"
@@ -97,7 +96,7 @@ jobs:
           timeout --preserve-status --signal=TERM --kill-after=120s 20700 python -m mediagrab
           code=$?
           if [ "$code" -eq 0 ] || [ "$code" -eq 124 ] || [ "$code" -eq 143 ] || [ "$code" -eq 137 ]; then
-            echo "Окно работы закончилось — следующий запуск по расписанию."
+            echo "Окно работы закончилось."
             exit 0
           fi
           exit "$code"

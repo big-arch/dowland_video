@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import html
 import logging
 import secrets
 import time
@@ -23,7 +21,7 @@ from .keyboards import (
     quality_keyboard,
     settings_keyboard,
 )
-from .links import detect_platform, is_playlist_url, resolve_short_url, split_supported
+from .links import GENERIC, detect_platform, extract_urls, is_playlist_url, normalize_url
 from .runner import Runner
 from .storage import UserStore
 from .texts import (
@@ -35,7 +33,6 @@ from .texts import (
     link_card,
     settings_text,
 )
-from .utils import clamp_text
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +41,21 @@ _ALLOWED_VIDEO = set(VIDEO_OPTIONS) | {144, 240, 1440, 2160}
 _ALLOWED_AUDIO = set(AUDIO_OPTIONS) | {64, 96, 256}
 MIN_AUDIO_KBPS = 64
 MAX_AUDIO_KBPS = 320
+
+
+def message_urls(message: Message) -> list[str]:
+    """Telegram хранит адрес скрытых ссылок отдельно, а смещения в UTF-16."""
+    text = message.text or message.caption or ""
+    entities = message.entities if message.text else message.caption_entities
+    urls = []
+    for entity in entities or ():
+        if entity.type not in {"url", "text_link"}:
+            continue
+        value = entity.url if entity.type == "text_link" else entity.extract_from(text)
+        url = normalize_url(value or "")
+        if url and url not in urls:
+            urls.append(url)
+    return urls or extract_urls(text)
 
 
 @dataclass(slots=True)
@@ -147,49 +159,46 @@ def build_router(
 
     # -------------------------------------------------------------- ссылки
 
-    @router.message(F.text & ~F.text.startswith("/"))
+    @router.message(Command("audio", "choose", "best"))
+    @router.message((F.text & ~F.text.startswith("/")) | (F.caption & ~F.caption.startswith("/")))
     async def on_text(message: Message) -> None:
         user = message.from_user
-        if user is None or not message.text:
+        if user is None or user.is_bot:
             return
-
-        supported, unsupported = split_supported(message.text)
-        if not supported:
-            if unsupported:
-                listing = "\n".join(
-                    f"• <code>{html.escape(clamp_text(url, 90))}</code>"
-                    for url in unsupported[:3]
-                )
-                await message.answer(
-                    f"{UNSUPPORTED_LINK}\n\nНе поддерживаются:\n{listing}",
-                    link_preview_options=_NO_PREVIEW,
-                )
-            else:
+        urls = message_urls(message)
+        if not urls:
+            if not message.caption or (message.caption or "").startswith("/"):
                 await message.answer(UNSUPPORTED_LINK, link_preview_options=_NO_PREVIEW)
             return
-
-        url = supported[0]
+        url = urls[0]
         if is_playlist_url(url):
             await message.answer(
                 "Плейлисты пока не поддерживаю — пришлите ссылку на конкретное видео."
             )
             return
 
-        resolved = await asyncio.to_thread(
-            resolve_short_url, url, proxy=settings.proxy
-        )
-        platform = detect_platform(resolved)
-        if platform is None:
-            await message.answer(UNSUPPORTED_LINK, link_preview_options=_NO_PREVIEW)
-            return
-
+        platform = detect_platform(url) or GENERIC
         prefs = await store.get(user.id)
-        token = pending.add(resolved, platform, user.id)
-        await message.answer(
-            link_card(platform, resolved, ignored=max(0, len(supported) - 1)),
-            reply_markup=download_keyboard(token, prefs),
-            link_preview_options=_NO_PREVIEW,
-        )
+        command = (message.text or message.caption or "").split(maxsplit=1)
+        command = command[0].split("@")[0].lower() if command else ""
+        token = pending.add(url, platform, user.id)
+        if command == "/choose" or (message.chat.type != "private" and command not in {"/audio", "/best"}):
+            await message.answer(
+                link_card(platform, url, ignored=len(urls) - 1),
+                reply_markup=download_keyboard(token, prefs),
+                link_preview_options=_NO_PREVIEW,
+            )
+            return
+        audio = command == "/audio"
+        try:
+            await runner.enqueue(
+                message, url=url, platform=platform, kind="audio" if audio else "video",
+                quality=prefs.audio_kbps if audio else (0 if command == "/best" else prefs.video_height),
+                auto_fit=not audio and command != "/best" and prefs.video_height == 0,
+                choice_token=token, ignored=len(urls) - 1,
+            )
+        except BotError as exc:
+            await message.answer(error_text(exc))
 
     # ------------------------------------------------------------ callbacks
 
@@ -226,6 +235,8 @@ def build_router(
                 platform=item.platform,
                 kind=media_kind,
                 quality=quality,
+                user_id=call.from_user.id,
+                choice_token=token,
             )
         except BotError as exc:
             await call.message.answer(error_text(exc))
@@ -269,6 +280,9 @@ def build_router(
         if item is None:
             await call.answer("Ссылка устарела, отправьте её заново.", show_alert=True)
             return
+        if item.user_id != call.from_user.id:
+            await call.answer("Это не ваша ссылка.", show_alert=True)
+            return
         await call.answer()
         try:
             await call.message.edit_text(
@@ -286,6 +300,9 @@ def build_router(
         item = pending.get(token)
         if item is None:
             await call.answer("Ссылка устарела, отправьте её заново.", show_alert=True)
+            return
+        if item.user_id != call.from_user.id:
+            await call.answer("Это не ваша ссылка.", show_alert=True)
             return
         prefs = await store.get(call.from_user.id)
         await call.answer()

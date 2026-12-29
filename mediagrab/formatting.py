@@ -11,7 +11,7 @@ from .utils import human_duration, human_size, human_speed, progress_bar
 _STAGE_TITLES = {
     "downloading": "⬇️ Скачиваю",
     "processing": "⚙️ Обрабатываю",
-    "uploading": "📤 Отправляю",
+    "uploading": "📤 Отправляю в Telegram",
 }
 
 

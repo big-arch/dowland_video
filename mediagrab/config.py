@@ -6,19 +6,22 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .quality import BEST_VIDEO
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-DEFAULT_VIDEO_HEIGHT = 720
+DEFAULT_VIDEO_HEIGHT = BEST_VIDEO
 DEFAULT_AUDIO_KBPS = 192
 
 
-def load_dotenv(path: Path) -> None:
-    """Минимальный загрузчик .env. Реальные переменные окружения приоритетнее файла."""
+def read_dotenv(path: Path) -> dict[str, str]:
+    """Читает .env без изменения окружения вызывающего процесса."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return {}
 
+    values: dict[str, str] = {}
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -28,6 +31,13 @@ def load_dotenv(path: Path) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        values.setdefault(key, value)
+    return values
+
+
+def load_dotenv(path: Path) -> None:
+    """Реальные переменные окружения приоритетнее файла."""
+    for key, value in read_dotenv(path).items():
         os.environ.setdefault(key, value)
 
 
@@ -85,8 +95,9 @@ class Settings:
     admin_ids: frozenset[int] = field(default_factory=frozenset)
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset)
     keep_files: bool = False
-    request_timeout: int = 30
-    drop_pending_updates: bool = True
+    request_timeout: int = 15
+    drop_pending_updates: bool = False
+    allow_fake_ip_dns: bool = False
 
     @property
     def max_upload_bytes(self) -> int:
@@ -111,8 +122,8 @@ class Settings:
             cookies_dir=Path(_env_str("COOKIES_DIR", "cookies")).expanduser(),
             max_upload_mb=max_upload_mb,
             max_concurrent=_env_int("MAX_CONCURRENT_DOWNLOADS", 2, minimum=1),
-            rate_limit_sec=_env_int("RATE_LIMIT_SECONDS", 10, minimum=0),
-            default_video_height=_env_int("DEFAULT_VIDEO_HEIGHT", DEFAULT_VIDEO_HEIGHT, minimum=144),
+            rate_limit_sec=_env_int("RATE_LIMIT_SECONDS", 0, minimum=0),
+            default_video_height=_env_int("DEFAULT_VIDEO_HEIGHT", DEFAULT_VIDEO_HEIGHT, minimum=0),
             default_audio_kbps=_env_int("DEFAULT_AUDIO_KBPS", DEFAULT_AUDIO_KBPS, minimum=64),
             proxy=_env_str("PROXY_URL") or None,
             local_api_url=local_api,
@@ -123,6 +134,7 @@ class Settings:
             admin_ids=_env_ids("ADMIN_IDS"),
             allowed_user_ids=_env_ids("ALLOWED_USER_IDS"),
             keep_files=_env_bool("KEEP_FILES", False),
-            request_timeout=_env_int("REQUEST_TIMEOUT", 30, minimum=5),
-            drop_pending_updates=_env_bool("DROP_PENDING_UPDATES", True),
+            request_timeout=_env_int("REQUEST_TIMEOUT", 15, minimum=5),
+            drop_pending_updates=_env_bool("DROP_PENDING_UPDATES", False),
+            allow_fake_ip_dns=_env_bool("ALLOW_FAKE_IP_DNS", False),
         )
