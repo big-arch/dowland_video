@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def hermes_has_receiver(token: str) -> bool:
+def hermes_has_receiver(token: str, *, expected_pid: int | None = None) -> bool:
     """Не запускаем второй getUpdates поверх Hermes с тем же токеном.
 
     Только наблюдение. Чужую блокировку не снимаем, настройки не меняем.
@@ -22,7 +22,7 @@ def hermes_has_receiver(token: str) -> bool:
     try:
         lease = json.loads((folder / f"telegram-bot-token-{key}.lock").read_text(encoding="utf-8"))
         pid = int(lease["pid"])
-        if pid <= 0 or pid > 2**31 - 1:
+        if pid <= 0 or pid > 2**31 - 1 or (expected_pid is not None and pid != expected_pid):
             return False
         if sys.platform == "win32":
             # os.kill(pid, 0) в Windows не является безопасной проверкой процесса.

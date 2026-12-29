@@ -30,6 +30,8 @@ def test_hermes_preflight_checks_only_same_live_bot(tmp_path, monkeypatch):
     path = tmp_path / f"telegram-bot-token-{key}.lock"
     path.write_text(json.dumps({"pid": os.getpid()}))
     assert hermes_has_receiver("example-bot")
+    assert hermes_has_receiver("example-bot", expected_pid=os.getpid())
+    assert not hermes_has_receiver("example-bot", expected_pid=os.getpid()+1)
     assert not hermes_has_receiver("another-bot")
     path.write_text("invalid")
     assert not hermes_has_receiver("example-bot")

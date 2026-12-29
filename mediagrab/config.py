@@ -14,13 +14,14 @@ DEFAULT_VIDEO_HEIGHT = BEST_VIDEO
 DEFAULT_AUDIO_KBPS = 192
 
 
-def load_dotenv(path: Path) -> None:
-    """Минимальный загрузчик .env. Реальные переменные окружения приоритетнее файла."""
+def read_dotenv(path: Path) -> dict[str, str]:
+    """Читает .env без изменения окружения вызывающего процесса."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return {}
 
+    values: dict[str, str] = {}
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -30,6 +31,13 @@ def load_dotenv(path: Path) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        values.setdefault(key, value)
+    return values
+
+
+def load_dotenv(path: Path) -> None:
+    """Реальные переменные окружения приоритетнее файла."""
+    for key, value in read_dotenv(path).items():
         os.environ.setdefault(key, value)
 
 
